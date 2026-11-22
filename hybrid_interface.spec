@@ -32,7 +32,7 @@ a = Analysis(
     ] + collect_data_files("psychopy", excludes=["demos/**", "tests/**"]) + collect_data_files("ultralytics"),
     hiddenimports=[
         "backports.tarfile",
-        "psychopy.core", "psychopy.event", "psychopy.visual", "psychopy.visual.textbox2",
+        "psychopy.core", "psychopy.event", "psychopy.visual", "psychopy.visual.textbox2", "psychopy.visual.line",
         "psychopy.visual.backends.pygletbackend", "psychopy.visual.backends.glfwbackend",
         "cv2", "pygame", "ultralytics", "ultralytics.trackers", "ultralytics.models.yolo.detect", "lap",
         "sklearn.neighbors", "serial.tools.list_ports", "tkinter",
