@@ -94,7 +94,8 @@ def test_original_viewer_csv_and_embedded_analyzer_share_samples(app, tmp_path):
         window._on_connected(info)
         panel = window.p300_panel
         assert isinstance(panel, P300AnalyzerWindow)
-        assert window.tabs.count() == 4
+        assert window.tabs.count() == 5
+        assert window.tabs.tabText(window.tabs.indexOf(window.diagnostic_log)) == 'Журнал'
         marker = MarkerStub(p300_trial_markers(target_tile=4, t_start=.1, n_flashes=12))
         panel._attach_markers(marker, panel.connection_revision)
         panel._timer.stop()
@@ -178,7 +179,6 @@ def test_launcher_stops_owned_child_processes(app, tmp_path):
         "time.sleep(30)\n", encoding='utf-8')
     with patch('app.bci.controls.QSettings'), patch('app.bci.controls.prepare_runtime', return_value=root):
         controls = ProcessControls()
-        controls.python.setText(sys.executable)
         try:
             controls.launch('stimulus')
             wait_for(app, lambda: (root / 'child.pid').exists() and (root / 'arguments.txt').exists())
@@ -206,3 +206,48 @@ def test_launcher_stops_owned_child_processes(app, tmp_path):
         finally:
             controls.begin_shutdown()
             wait_for(app, controls.stopped)
+
+
+def test_component_dispatch_uses_upstream_app_namespace_without_host_gui(tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+    root = tmp_path / 'component-runtime'
+    (root / 'app').mkdir(parents=True)
+    (root / 'app' / '__init__.py').write_text('identity = "upstream"\n', encoding='utf-8')
+    (root / 'run_app.py').write_text(
+        'import app, json, sys\n'
+        'print(json.dumps({"identity": app.identity, "gui_loaded": "app.viewer" in sys.modules, "args": sys.argv[1:]}))\n',
+        encoding='utf-8')
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+    result = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'app/main.py'), '--component', 'stimulus',
+                             '--runtime-root', str(root), '--component-child', '--', '--no-analyzer'],
+                            cwd=root, env=env, text=True, capture_output=True, timeout=10, check=True)
+    data = json.loads(result.stdout)
+    assert data == {'identity': 'upstream', 'gui_loaded': False, 'args': ['--no-analyzer']}
+
+
+def test_component_arguments_reject_arbitrary_script_execution():
+    from app.bci.component_entry import validate_arguments
+    with pytest.raises(SystemExit):
+        validate_arguments('stimulus', ['-c', 'raise RuntimeError'])
+    with pytest.raises(SystemExit):
+        validate_arguments('protocol', ['arbitrary.py'])
+
+
+def test_frozen_protocol_nested_stimulus_uses_same_binary_and_process_group(monkeypatch, tmp_path):
+    import subprocess
+    from app.bci.component_entry import adapt_frozen_subprocesses
+    calls = []
+    class Popen:
+        def __init__(self, args, **kwargs):
+            calls.append((args, kwargs))
+    monkeypatch.setattr(subprocess, 'Popen', Popen)
+    adapt_frozen_subprocesses(tmp_path, '/bundle/HybridInterface')
+    subprocess.Popen(['/bundle/HybridInterface', str(tmp_path / 'run_app.py'),
+                      '--no-analyzer', '--sequences', '12'], cwd=str(tmp_path))
+    args, kwargs = calls[0]
+    assert args == ['/bundle/HybridInterface', '--component', 'stimulus', '--runtime-root', str(tmp_path),
+                    '--component-child', '--', '--no-analyzer', '--sequences', '12']
+    assert kwargs == {'cwd': str(tmp_path)}

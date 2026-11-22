@@ -1,5 +1,8 @@
 """Offline import and numerical smoke check for the packaged application."""
 import importlib.metadata
+from importlib.util import find_spec
+from pathlib import Path
+import sys
 import numpy as np
 from pylsl import library_version
 from p300_analysis.signal_processing import bandpass_filter
@@ -17,5 +20,17 @@ def self_check():
     assert validation['summary']['both_decide'] == validation['summary']['trials']
     plan = ExperimentPlan('self-check', trials=9).targets()
     assert sorted(plan) == list(range(9))
-    return {'ok': True, 'lsl': library_version(), 'engine': 'p300_analysis', 'unified_plan': plan, 'synthetic_validation': validation,
+    if getattr(sys, 'frozen', False):
+        if sys.version_info[:2] != (3, 10):
+            raise RuntimeError('Сборка должна использовать Python 3.10')
+        root = Path(sys._MEIPASS)
+        scripts = ('vendor/hybrid_bci/run_app.py', 'vendor/hybrid_bci/scripts/protocol_runner_gui.py',
+                   'integrations/camera_p300/run_cards.py')
+        missing = [name for name in ('psychopy', 'pyglet', 'cv2', 'pygame', 'ultralytics', 'sklearn', 'lap')
+                   if find_spec(name) is None]
+        missing.extend(name for name in scripts if not (root / name).is_file())
+        if missing:
+            raise RuntimeError('В сборке отсутствуют компоненты: ' + ', '.join(missing))
+    return {'ok': True, 'python': sys.version.split()[0], 'lsl': library_version(),
+            'engine': 'p300_analysis', 'unified_plan': plan, 'synthetic_validation': validation,
             'versions': {name: importlib.metadata.version(name) for name in ('numpy', 'scipy', 'pylsl')}}

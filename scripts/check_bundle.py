@@ -21,8 +21,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hybrid-check-") as folder:
         report = Path(folder) / "check.json"
         env = {**os.environ, "MPLBACKEND": "Agg", "MPLCONFIGDIR": folder}
+        # Windows one-file builds unpack bundled PsychoPy and Torch before
+        # the check starts. Allow time for extraction and antivirus scanning.
+        timeout = 300 if sys.platform == "win32" else 60
         subprocess.run([str(executable), "--self-check", "--report", str(report)],
-                       check=True, timeout=60, env=env)
+                       check=True, timeout=timeout, env=env)
         result = json.loads(report.read_text(encoding="utf-8"))
         if result.get("ok") is not True:
             raise RuntimeError("Bundle self-check failed")
