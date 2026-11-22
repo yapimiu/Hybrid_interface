@@ -4,3 +4,6 @@ pygame==2.6.1
 ultralytics==8.3.230
 lap==0.5.12
 scikit-learn==1.7.2
+# Official CPU wheels for the supported Windows CPython 3.10 x64 build.
+torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.8.0%2Bcpu-cp310-cp310-win_amd64.whl#sha256=7cc4af6ba954f36c2163eab98cf113c137fc25aa8bbf1b06ef155968627beed2 ; sys_platform == 'win32' and python_version == '3.10' and implementation_name == 'cpython' and (platform_machine == 'AMD64' or platform_machine == 'x86_64')
+torchvision @ https://download-r2.pytorch.org/whl/cpu/torchvision-0.23.0%2Bcpu-cp310-cp310-win_amd64.whl#sha256=758fa965628ec53712fffdd866401329e8a5f2c5d36325b17aad771d2d2e3495 ; sys_platform == 'win32' and python_version == '3.10' and implementation_name == 'cpython' and (platform_machine == 'AMD64' or platform_machine == 'x86_64')

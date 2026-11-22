@@ -12,6 +12,12 @@
 завершается ошибкой DLL, сохраните полный текст ошибки и проверьте Python
 3.10 x64 и Microsoft Visual C++ Redistributable 2015–2022 x64.
 
+Для Windows CPython 3.10 x64 закреплены официальные CPU-сборки Torch 2.8.0
+и torchvision 0.23.0 с SHA-256. После сборки `scripts/check_bundle.py`
+отдельно проверяет импорт YOLO и операцию `torch.ones` внутри EXE, без камеры
+и модели. При ошибке выводятся JSON-отчёт и исключение. Ручной запуск:
+`dist\HybridInterface.exe --check-camera-runtime --report camera-runtime.json`.
+
 Используется самый новый поток типа `EEG` или `Signal`; поток без отсчётов пропускается. Последний блок отображается под графиками и доступен в коде как `window.signal_array`.
 
 В сборку входят Python 3.10, стимулятор PsychoPy Пронина, анализатор P300,
