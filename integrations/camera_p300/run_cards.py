@@ -166,6 +166,7 @@ def main():
     if not control or control.get('state') != 'paused' or meta.get('recording_complete'):
         parser.error('Hybrid Interface должен ожидать поток маркеров этой сессии')
 
+    from ultralytics import YOLO
     import cv2
     import pygame
     from pylsl import StreamInfo, StreamOutlet, local_clock
@@ -181,7 +182,6 @@ def main():
         capture = cv2.VideoCapture(str(args.video) if args.video is not None else args.camera)
         if not capture.isOpened():
             raise RuntimeError('Не удалось открыть источник: проверьте --camera или --video')
-        from ultralytics import YOLO
         model = YOLO(args.weights)
         rng = random.Random(meta['plan']['seed'])
         trial = 1
