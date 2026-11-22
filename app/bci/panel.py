@@ -15,6 +15,7 @@ from p300_analysis.session_recorder import SessionRecorder
 from p300_analysis.run_export import export_run_continuous_csv, export_run_data, export_run_data_all_stims
 from .bridge import ConnectMarkers, DiscoverMarkers, SharedEEGInlet, ObservedMarkerInlet
 from .marker_streams import marker_stream_label
+from app.diagnostic_log import stream_description
 from .erp_sums import ObjectSumsView
 
 
@@ -54,6 +55,7 @@ class P300Panel(upstream.P300AnalyzerWindow):
     connection_changed = pyqtSignal(bool, str)
     marker_observed = pyqtSignal(str, float)
     marker_selection_required = pyqtSignal(str)
+    diagnostic = pyqtSignal(str, str)
     analysis_updated = pyqtSignal(object)
 
     def __init__(self, parent=None):
@@ -133,6 +135,9 @@ class P300Panel(upstream.P300AnalyzerWindow):
     def _show_marker_streams(self, streams):
         if self.closing:
             return
+        self.diagnostic.emit('P300', f'Найдено потоков событий: {len(streams)}')
+        for info in streams[:20]:
+            self.diagnostic.emit('P300', 'Поток событий: ' + stream_description(info))
         selected = self._selected_marker_info
         self.marker_streams.clear()
         self.marker_streams.addItem('Автоматически', None)
@@ -156,6 +161,7 @@ class P300Panel(upstream.P300AnalyzerWindow):
             return
         self.btn_find_markers.setEnabled(False)
         self._set_status('Поиск потоков событий LSL…')
+        self.diagnostic.emit('P300', 'Поиск потоков событий LSL')
         self.marker_discovery = DiscoverMarkers(self)
         self.marker_discovery.found.connect(self._marker_streams_found)
         self.marker_discovery.failed.connect(self._marker_search_failed)
@@ -176,6 +182,7 @@ class P300Panel(upstream.P300AnalyzerWindow):
 
     def _marker_search_failed(self, message):
         if not self.closing and not self.managed_session:
+            self.diagnostic.emit('P300', 'Ошибка поиска потоков событий')
             self._set_status('Ошибка поиска потоков событий: ' + message)
 
     def _marker_search_finished(self):
@@ -261,6 +268,7 @@ class P300Panel(upstream.P300AnalyzerWindow):
         self.marker_streams.setEnabled(False)
         self.btn_find_markers.setEnabled(False)
         self._set_status('Подключение к потоку маркеров…')
+        self.diagnostic.emit('P300', 'Подключение к потоку маркеров')
         self.connector = ConnectMarkers(self.marker_name.text(), self, stream_info=self._selected_marker_info)
         self.connector.found.connect(lambda streams: self._show_marker_streams(streams)
                                      if revision == self.connection_revision else None)
@@ -274,6 +282,15 @@ class P300Panel(upstream.P300AnalyzerWindow):
 
     def _connect_failed(self, message, revision):
         if revision == self.connection_revision and not self.closing:
+            if 'Потоки событий не найдены' in message:
+                diagnosis = 'Источники событий LSL не найдены; включите публикацию маркеров'
+            elif 'Найдено несколько потоков событий' in message:
+                diagnosis = 'Найдено несколько источников событий; выберите нужный поток'
+            elif 'Нужен один поток маркеров' in message:
+                diagnosis = 'По точному имени не найден единственный поток; выполните поиск и выберите источник'
+            else:
+                diagnosis = 'Ошибка открытия или подключения к потоку маркеров'
+            self.diagnostic.emit('P300', diagnosis)
             self._set_status(message)
             self.btn_connect.setEnabled(self.stream_info is not None)
             self.marker_name.setEnabled(True)
@@ -294,6 +311,7 @@ class P300Panel(upstream.P300AnalyzerWindow):
         self._begin_connection_session()
         self.set_experiment_owned(self.managed_session)
         self._markers_presence_label.setText('Маркеры: ' + inlet.info().name())
+        self.diagnostic.emit('P300', 'Подключён поток маркеров ' + stream_description(inlet.info()))
         self.connection_changed.emit(True, inlet.info().name())
 
     def _update_loop(self):
@@ -307,6 +325,7 @@ class P300Panel(upstream.P300AnalyzerWindow):
                                        f'предварительный объект: {winner if winner is not None else "—"}')
             self.analysis_updated.emit(snap)
         except Exception as exc:
+            self.diagnostic.emit('P300', 'Ошибка обработки; анализ остановлен')
             self._on_disconnect_clicked()
             self._set_status('P300 остановлен: ' + str(exc))
 
@@ -315,6 +334,8 @@ class P300Panel(upstream.P300AnalyzerWindow):
         self.sums_view.refresh()  # эпохи, добранные при остановке
 
     def _on_disconnect_clicked(self):
+        if getattr(self, '_inlet_markers', None) is not None:
+            self.diagnostic.emit('P300', 'Маркеры отключены')
         self.connection_revision += 1
         if self.connector and self.connector.isRunning():
             self.connector.requestInterruption()

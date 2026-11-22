@@ -43,11 +43,15 @@ class Components(QObject):
         self.managed_session = False
         self.stops = 0
         self.validated = 0
+        self.camera_validated = 0
     def any_running(self):
         return False
     def validate_python(self):
         self.validated += 1
         return 'test-only'
+    def validate_camera(self):
+        self.camera_validated += 1
+        return 'test-camera'
     def launch(self, kind, extra_args=None):
         self.launched.append((kind, extra_args))
         return object()
@@ -66,7 +70,7 @@ class Cp1251StreamInfo(StreamInfo):
         raise UnicodeDecodeError('utf-8', b'\xdd\xca\xc3', 0, 1, 'invalid continuation byte')
 
 
-def setup(app, tmp_path, trials=1, info=None, external=False):
+def setup(app, tmp_path, trials=1, info=None, external=False, camera_cards=False):
     panel = P300Panel()
     panel.set_stream(info or StreamInfo('test', 'EEG', 21, 250, 'double64', 'test-only'), [f'Ch{i}' for i in range(21)])
     components = Components()
@@ -74,7 +78,8 @@ def setup(app, tmp_path, trials=1, info=None, external=False):
     controller.last_eeg_at = time.monotonic()
     if external:
         panel.marker_name.setText('ExternalMarkers')
-    controller.start(ExperimentPlan('synthetic-software-test', trials=trials, external_stimulus=external), tmp_path)
+    controller.start(ExperimentPlan('synthetic-software-test', trials=trials, external_stimulus=external,
+                                    camera_cards=camera_cards), tmp_path)
     wait(app, lambda: controller.state == 'connecting')
     controller.timer.stop()
     return panel, components, controller
@@ -169,14 +174,21 @@ def test_external_ambiguous_streams_stop_session_for_selection(app, tmp_path):
         cleanup(app, panel, controller)
 
 
-def test_external_stimulus_session_uses_reported_target(app, tmp_path):
-    panel, components, controller = setup(app, tmp_path, external=True)
+@pytest.mark.parametrize('camera_cards', [False, True])
+def test_external_stimulus_session_uses_reported_target(app, tmp_path, camera_cards):
+    panel, components, controller = setup(app, tmp_path, external=True, camera_cards=camera_cards)
     try:
-        assert not components.launched
+        expected_launches = [('camera', [str(controller.directory)])] if camera_cards else []
+        assert components.launched == expected_launches
+        assert components.camera_validated == int(camera_cards)
         assert components.validated == 0  # чужое Python-окружение Пронина не требуется
-        assert panel.marker_name.text() == 'ExternalMarkers'  # имя потока не перезаписано
         session = json.loads((controller.directory / 'session.json').read_text(encoding='utf-8'))
-        assert session['stimulus'] == {'mode': 'external'}
+        assert session['stimulus']['mode'] == 'external'
+        if camera_cards:
+            assert session['stimulus']['marker_stream'] == panel.marker_name.text()
+            assert panel.marker_name.text().endswith(controller.directory.name)
+        else:
+            assert panel.marker_name.text() == 'ExternalMarkers'
         assert session['targets'] == []
         target = 3
         panel._attach_markers(Markers(p300_trial_markers(target_tile=target, t_start=.1, n_flashes=12)), panel.connection_revision)
@@ -200,6 +212,7 @@ def test_external_stimulus_session_uses_reported_target(app, tmp_path):
         controller.tick()
         wait(app, controller.stopped)
         assert controller.state == 'completed'
+        wait(app, lambda: panel.marker_name.text() == 'ExternalMarkers')
         assert components.stops == 0  # чужой процесс стимулятора не останавливаем
         meta = json.loads((controller.directory / 'session.json').read_text(encoding='utf-8'))
         assert meta['recording_complete'] and meta['protocol_complete']
@@ -207,6 +220,51 @@ def test_external_stimulus_session_uses_reported_target(app, tmp_path):
         assert result['target'] == target and result['winner'] is None
         control = json.loads((controller.directory / 'stim_control.json').read_text(encoding='utf-8'))
         assert control['state'] == 'done'
+    finally:
+        cleanup(app, panel, controller)
+
+
+def test_camera_process_exit_closes_incomplete_session(app, tmp_path):
+    panel, components, controller = setup(app, tmp_path, external=True, camera_cards=True)
+    try:
+        components.component_finished.emit('camera', 1)
+        wait(app, controller.stopped)
+        assert controller.state == 'failed'
+        assert components.stops == 1
+        meta = json.loads((controller.directory / 'session.json').read_text(encoding='utf-8'))
+        assert meta['recording_complete']
+        assert not meta['protocol_complete']
+        assert 'код 1' in meta['reason']
+    finally:
+        cleanup(app, panel, controller)
+
+
+def test_vr_sdk_uses_external_session_readiness_and_archive(app, tmp_path):
+    from integrations.vr_p300.vr_p300 import VRP300Client
+
+    panel, _, controller = setup(app, tmp_path, external=True)
+    try:
+        client = VRP300Client(controller.directory, 'ExternalMarkers',
+                             sender=lambda value, timestamp: controller._marker(value, timestamp))
+        assert client.poll_ready() is None
+        panel._attach_markers(Markers(), panel.connection_revision)
+        panel._timer.stop()
+        assert client.poll_ready() == 1
+        client.start_trial(1, ['cup', 'book', *([None] * 7)], target_slot=1, timestamp=1)
+        for slot in range(9):
+            client.flash_on(slot, timestamp=2 + slot)
+            client.flash_off(slot, timestamp=2.1 + slot)
+        client.end_trial(timestamp=12)
+        assert controller.state == 'draining'
+        controller.end_received_at = controller.last_flash_at = time.monotonic() - 2
+        controller.tick()
+        assert controller.state == 'pause'
+        controller.deadline = 0
+        controller.tick()
+        wait(app, controller.stopped)
+        result = client.poll_result()
+        assert (result.trial, result.target_slot, result.status, result.object_id) == (1, 1, 'insufficient_evidence', None)
+        assert client.poll_result() is None
     finally:
         cleanup(app, panel, controller)
 

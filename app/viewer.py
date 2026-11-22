@@ -25,6 +25,7 @@ import pyqtgraph as pg
 from pylsl import StreamInlet, resolve_byprop
 
 from app.recording import CsvRecording
+from app.diagnostic_log import DiagnosticLog, stream_description
 from app.bci.panel import P300Panel
 from app.bci.controls import ProcessControls
 from app.bci.experiment_panel import ExperimentPanel
@@ -68,6 +69,7 @@ class LSLReceiver(QThread):
     connected = pyqtSignal(object)
     disconnected = pyqtSignal()
     chunk_received = pyqtSignal(object, object)
+    diagnostic = pyqtSignal(str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -102,7 +104,7 @@ class LSLReceiver(QThread):
                         info = self._choose_stream(streams)
                         break
                 except Exception:
-                    pass
+                    self.diagnostic.emit('EEG', 'Ошибка поиска потока ' + stream_type)
             if info is None:
                 continue
 
@@ -127,6 +129,8 @@ class LSLReceiver(QThread):
                 if isinstance(exc, TimeoutError):
                     self._silent_uids.add(uid)
                 if self._running:
+                    self.diagnostic.emit('EEG', 'Нет отсчётов более 5 секунд' if isinstance(exc, TimeoutError)
+                                         else 'Ошибка чтения или подключения; повторный поиск')
                     print(f"LSL: соединение прервано: {exc}", file=sys.stderr)
                     time.sleep(0.2)
             finally:
@@ -278,6 +282,7 @@ class SignalViewerWindow(QMainWindow):
         self.receiver = LSLReceiver(self)
         self.receiver.connected.connect(self._on_connected)
         self.receiver.disconnected.connect(self._on_disconnected)
+        self.receiver.diagnostic.connect(self.diagnostic_log.append)
         self.receiver.chunk_received.connect(self._on_chunk)
         self.receiver.chunk_received.connect(self.p300_panel.submit_eeg, Qt.DirectConnection)
         self.receiver.chunk_received.connect(self.experiment_panel.controller.eeg, Qt.DirectConnection)
@@ -415,6 +420,12 @@ class SignalViewerWindow(QMainWindow):
         self.tabs.addTab(self.component_controls, "Запуск и проверка")
         self.experiment_panel = ExperimentPanel(self, self)
         self.tabs.insertTab(0, self.experiment_panel, "Единый эксперимент")
+        self.diagnostic_log = DiagnosticLog(self)
+        self.tabs.addTab(self.diagnostic_log, 'Журнал')
+        self.p300_panel.diagnostic.connect(self.diagnostic_log.append)
+        self.component_controls.diagnostic.connect(self.diagnostic_log.append)
+        self.experiment_panel.controller.state_changed.connect(self.diagnostic_log.experiment_state)
+        self.diagnostic_log.append('Приложение', 'Запущено; поиск EEG/Signal')
         self.setCentralWidget(self.tabs)
         self.resize(1600, 1000)
 
@@ -440,6 +451,7 @@ class SignalViewerWindow(QMainWindow):
         self.channel_widgets.clear()
 
     def _on_connected(self, info):
+        self.diagnostic_log.append('EEG', 'Подключён поток ' + stream_description(info))
         if self.recording.active:
             self._stop_recording("Запись завершена при смене потока")
         self._connected = True
@@ -480,6 +492,7 @@ class SignalViewerWindow(QMainWindow):
         self.p300_panel.set_stream(info, channel_names)
 
     def _on_disconnected(self):
+        self.diagnostic_log.append('EEG', 'Связь потеряна; повторный поиск EEG/Signal')
         self._connected = False
         if self.recording.active:
             self._stop_recording("Поток отключён. Запись завершена")
@@ -561,6 +574,7 @@ class SignalViewerWindow(QMainWindow):
         )
 
     def _recording_error(self, error: Exception):
+        self.diagnostic_log.append('CSV', 'Ошибка записи; сохранение остановлено')
         try:
             self.recording.stop()
         except OSError:

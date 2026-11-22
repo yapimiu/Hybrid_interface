@@ -6,7 +6,7 @@ import shutil
 import sys
 
 from PyQt5.QtCore import QProcess, QProcessEnvironment, QSettings, QThread, QTimer, pyqtSignal
-from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QFileDialog, QPlainTextEdit
+from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QFileDialog, QPlainTextEdit, QGroupBox, QFormLayout, QSpinBox
 
 from .panel import output_root
 from .process_tree import ProcessTree
@@ -45,6 +45,7 @@ class ValidationJob(QThread):
 class ProcessControls(QWidget):
     shutdown_progress = pyqtSignal()
     component_finished = pyqtSignal(str, int)
+    diagnostic = pyqtSignal(str, str)
     managed_session = False
 
     def __init__(self, parent=None):
@@ -61,21 +62,9 @@ class ProcessControls(QWidget):
             'Алгоритмы и последовательность протокола не изменены.')
         description.setWordWrap(True)
         layout.addWidget(description)
-        row = QHBoxLayout()
-        row.addWidget(QLabel('Python окружения Пронина:'))
-        candidates = list(Path(sys.executable).resolve().parents)[:4] if getattr(sys, 'frozen', False) else [Path(__file__).resolve().parents[2]]
-        local_python = next((root / '.venv-pronin' / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
-                             for root in candidates if (root / '.venv-pronin' / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')).is_file()), None)
-        default_python = str(local_python) if local_python else ('' if getattr(sys, 'frozen', False) else sys.executable)
-        self.python = QLineEdit(str(self.settings.value('python', default_python)))
-        row.addWidget(self.python)
-        choose = QPushButton('Выбрать…')
-        choose.clicked.connect(self.choose_python)
-        row.addWidget(choose)
-        layout.addLayout(row)
-        hint = QLabel('В выбранном окружении нужны зависимости исходной программы. Для стимулятора: PsychoPy, numpy, pylsl. '
-                      'Для гибридного протокола дополнительно PyQt5, pyqtgraph, scipy, pyserial и openpyxl. '
-                      'Если всё уже работает в отдельном проекте, выберите его Python.')
+        hint = QLabel('Компоненты используют среду приложения и запускаются отдельными процессами. '
+                      'Выбирать внешний Python не требуется. При запуске из исходников зависимости '
+                      'стимулятора и камеры должны быть установлены в текущем окружении.')
         hint.setWordWrap(True)
         layout.addWidget(hint)
         row = QHBoxLayout()
@@ -89,6 +78,23 @@ class ProcessControls(QWidget):
         stop.clicked.connect(self.stop_processes)
         row.addWidget(stop)
         layout.addLayout(row)
+        camera_group = QGroupBox('Карточки камеры — P300')
+        camera_form = QFormLayout(camera_group)
+        self.camera_weights = self._camera_file_field(camera_form, 'Локальные веса YOLO (.pt):', 'camera_weights', 'Локальные веса YOLO', 'YOLO (*.pt)')
+        self.camera_index = QSpinBox()
+        self.camera_index.setRange(0, 99)
+        self.camera_index.setValue(int(self.settings.value('camera_index', 1)))
+        self.camera_index.valueChanged.connect(lambda value: self.settings.setValue('camera_index', value))
+        camera_form.addRow('Индекс камеры:', self.camera_index)
+        self.camera_video = self._camera_file_field(camera_form, 'Видео вместо камеры (необязательно):', 'camera_video', 'Локальный видеофайл')
+        self.camera_frontend = self._camera_file_field(camera_form, 'Исходный sended.py (необязательно):', 'camera_frontend', 'Исходный sended.py', 'Python (*.py)')
+        camera_hint = QLabel('Запуск из вкладки «Единый эксперимент», режим «Карточки камеры — P300». '
+            'Используется среда приложения. '
+            'Веса выбираются локально; пустое поле видео означает камеру. '
+            'Без sended.py используется встроенное окно карточек.')
+        camera_hint.setWordWrap(True)
+        camera_form.addRow(camera_hint)
+        layout.addWidget(camera_group)
         self.validate_button = QPushButton('Проверка P300 без оборудования (симулятор Пронина)')
         self.validate_button.clicked.connect(self.validate)
         layout.addWidget(self.validate_button)
@@ -100,22 +106,44 @@ class ProcessControls(QWidget):
         self.log.document().setMaximumBlockCount(1500)
         layout.addWidget(self.log)
 
-    def choose_python(self):
-        path, _ = QFileDialog.getOpenFileName(self, 'Python исходного окружения Пронина')
-        if path:
-            self.python.setText(path)
-            self.settings.setValue('python', path)
+    def _camera_file_field(self, form, label, key, title, file_filter='Все файлы (*)'):
+        field = QLineEdit(str(self.settings.value(key, '')))
+        field.editingFinished.connect(lambda: self.settings.setValue(key, field.text().strip()))
+        row = QHBoxLayout()
+        row.addWidget(field)
+        choose = QPushButton('Выбрать…')
+        def select():
+            path, _ = QFileDialog.getOpenFileName(self, title, '', file_filter)
+            if path:
+                field.setText(path)
+                self.settings.setValue(key, path)
+        choose.clicked.connect(select)
+        row.addWidget(choose)
+        form.addRow(label, row)
+        return field
 
     def any_running(self):
         return any(p.state() != QProcess.NotRunning for p in self.processes.values())
 
     def validate_python(self):
-        python = self.python.text().strip()
-        if not Path(python).is_file() or (getattr(sys, 'frozen', False) and Path(python).resolve() == Path(sys.executable).resolve()):
-            raise ValueError('Выберите Python окружения Пронина во вкладке «Запуск и проверка»')
-        return python
+        # Preserve sys.executable's venv symlink in source mode.
+        return sys.executable
+
+    def validate_camera(self):
+        """Local path preflight only; never probe hardware or import camera dependencies."""
+        weights = self.camera_weights.text().strip()
+        if not weights or not Path(weights).is_file() or Path(weights).suffix.lower() != '.pt':
+            raise ValueError('Выберите существующий локальный файл весов YOLO .pt; автоматическая загрузка не используется')
+        for field, label in ((self.camera_video, 'видеофайл'), (self.camera_frontend, 'sended.py')):
+            value = field.text().strip()
+            if value and not Path(value).is_file():
+                raise ValueError('Не найден выбранный ' + label)
+        return self.validate_python()
 
     def launch(self, kind, extra_args=None):
+        if kind not in ('camera', 'stimulus', 'protocol'):
+            self.status.setText('Неизвестный компонент')
+            return
         if self.managed_session and extra_args is None:
             self.status.setText('Компонентами сейчас управляет единый эксперимент')
             return
@@ -123,24 +151,50 @@ class ProcessControls(QWidget):
         if existing and existing.state() != QProcess.NotRunning:
             self.status.setText('Этот компонент уже запущен')
             return
-        other = self.processes.get('protocol' if kind == 'stimulus' else 'stimulus')
-        if other and other.state() != QProcess.NotRunning:
+        if any(name != kind and process.state() != QProcess.NotRunning for name, process in self.processes.items()):
             self.status.setText('Сначала остановите текущий компонент: протокол сам управляет стимулятором, два потока маркеров недопустимы.')
             return
         try:
-            python = self.validate_python()
+            python = self.validate_camera() if kind == 'camera' else self.validate_python()
         except ValueError as exc:
             self.status.setText(str(exc))
+            self.diagnostic.emit('Процессы', 'Проверка окружения не пройдена')
             return
         try:
-            root = prepare_runtime(output_root())
+            if kind == 'camera':
+                if not extra_args or len(extra_args) != 1 or not Path(extra_args[0]).is_dir():
+                    raise ValueError('Камера запускается только для текущей папки единого эксперимента')
+                root = Path(extra_args[0]).resolve()
+                bundle = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parents[2]))
+                script = bundle / 'integrations' / 'camera_p300' / 'run_cards.py'
+                if not script.is_file():
+                    raise ValueError('Не найден встроенный запуск карточек камеры; проверьте сборку приложения')
+            else:
+                root = prepare_runtime(output_root())
+                script = root / ('run_app.py' if kind == 'stimulus' else 'scripts/protocol_runner_gui.py')
         except Exception as exc:
             self.status.setText('Не удалось подготовить исходные программы: ' + str(exc))
+            self.diagnostic.emit('Процессы', 'Не удалось подготовить исходные программы')
             return
-        script = 'run_app.py' if kind == 'stimulus' else 'scripts/protocol_runner_gui.py'
-        args = [str(Path(__file__).with_name('launch_upstream.py')), str(root / script)] + (['--no-analyzer'] if kind == 'stimulus' else [])
-        if extra_args:
-            args.extend(extra_args)
+        payload = ['--no-analyzer'] if kind == 'stimulus' else []
+        if kind == 'camera':
+            payload.extend([str(root), '--weights', str(Path(self.camera_weights.text().strip()).resolve())])
+            if self.camera_video.text().strip():
+                payload.extend(['--video', str(Path(self.camera_video.text().strip()).resolve())])
+            else:
+                payload.extend(['--camera', str(self.camera_index.value())])
+            if self.camera_frontend.text().strip():
+                payload.extend(['--frontend', str(Path(self.camera_frontend.text().strip()).resolve())])
+        elif extra_args:
+            payload.extend(extra_args)
+        from .component_entry import validate_arguments
+        try:
+            validate_arguments(kind, payload)
+        except SystemExit:
+            self.status.setText('Недопустимые аргументы компонента')
+            return
+        args = ([] if getattr(sys, 'frozen', False) else [str(Path(__file__).resolve().parents[1] / 'main.py')])
+        args.extend(['--component', kind, '--runtime-root', str(root), '--', *payload])
         process = QProcess(self)
         process.setProgram(python)
         process.setArguments(args)
@@ -151,23 +205,52 @@ class ProcessControls(QWidget):
             env.remove(key)
         env.insert('PYTHONUNBUFFERED', '1')
         env.insert('PYTHONIOENCODING', 'utf-8')
+        if kind == 'camera':
+            env.insert('YOLO_AUTOINSTALL', 'false')
         process.setProcessEnvironment(env)
         process.setProcessChannelMode(QProcess.MergedChannels)
-        process.readyReadStandardOutput.connect(lambda: self.log.appendPlainText(bytes(process.readAllStandardOutput()).decode('utf-8', errors='replace')))
+        process.readyReadStandardOutput.connect(lambda: self._read_process_output(kind, process))
         process.errorOccurred.connect(lambda _error: self._process_error(kind, process))
         process.finished.connect(lambda code, _status: self.status.setText(f'{kind}: процесс завершён, код {code}. Подробности в журнале.'))
         process.started.connect(lambda: self._own_process(kind, process))
+        process.started.connect(lambda: self.diagnostic.emit('Процессы', f'{kind}: запущен'))
+        process.finished.connect(lambda code, _status: self.diagnostic.emit('Процессы', f'{kind}: завершён, код {code}'))
         process.finished.connect(lambda: self._release_process(kind))
         process.finished.connect(lambda code, _status: self.component_finished.emit(kind, code))
         process.finished.connect(self.shutdown_progress)
         self.processes[kind] = process
-        self.settings.setValue('python', python)
+        if kind == 'camera':
+            for key in ('camera_weights', 'camera_video', 'camera_frontend'):
+                self.settings.setValue(key, getattr(self, key).text().strip())
         self.log.appendPlainText('Запуск: ' + python + ' ' + ' '.join(args))
         self.status.setText('Запускается ' + kind)
+        self.diagnostic.emit('Процессы', f'{kind}: запуск')
         process.start()
         return process
 
+    def _read_process_output(self, kind, process):
+        text = bytes(process.readAllStandardOutput()).decode('utf-8', errors='replace')
+        self.log.appendPlainText(text)
+        # Chunk boundaries need not coincide with lines. Keep only a short tail
+        # on the process; emit fixed categories, never the external payload.
+        combined = getattr(process, '_diagnostic_tail', '') + text
+        process._diagnostic_tail = combined[-200:]
+        lowered = combined.lower()
+        if kind == 'camera' and ('modulenotfounderror' in lowered or 'importerror' in lowered):
+            self.diagnostic.emit('Процессы', 'camera: отсутствуют зависимости среды приложения')
+        elif kind == 'camera' and ('не удалось открыть источник' in lowered or 'источник не передаёт кадры' in lowered):
+            self.diagnostic.emit('Процессы', 'camera: источник камеры/видео недоступен или видео закончилось')
+        elif kind == 'camera' and ('filenotfounderror' in lowered or 'invalid load key' in lowered or 'weights only load failed' in lowered):
+            self.diagnostic.emit('Процессы', 'camera: не удалось загрузить локальные ресурсы; проверьте веса модели и выбранные файлы')
+        elif kind == 'camera' and 'результат p300 не получен' in lowered:
+            self.diagnostic.emit('Процессы', 'camera: результат P300 не получен; проверьте поток маркеров и состояние сессии')
+        elif 'не удалось создать стрим' in lowered or 'could not create stream' in lowered:
+            self.diagnostic.emit('Процессы', f'{kind}: LSL не удалось создать стрим; проверьте liblsl и публикацию источника')
+        elif 'traceback (most recent call last)' in lowered:
+            self.diagnostic.emit('Процессы', f'{kind}: исключение во внешней программе')
+
     def _process_error(self, kind, process):
+        self.diagnostic.emit('Процессы', f'{kind}: ошибка процесса, код {int(process.error())}')
         self.status.setText('Ошибка запуска: ' + process.errorString())
         if process.error() == QProcess.FailedToStart:
             self.component_finished.emit(kind, -1)
@@ -177,6 +260,7 @@ class ProcessControls(QWidget):
             self.process_trees[kind] = ProcessTree(process.processId())
         except Exception as exc:
             process.kill()
+            self.diagnostic.emit('Процессы', 'Не удалось установить управление дочерними процессами')
             self.log.appendPlainText('Не удалось установить управление дочерними процессами: ' + str(exc))
 
     def _release_process(self, kind):
@@ -187,6 +271,7 @@ class ProcessControls(QWidget):
     def stop_processes(self):
         for process in self.processes.values():
             if process.state() != QProcess.NotRunning:
+                self.diagnostic.emit('Процессы', 'Остановка собственного процесса')
                 process.terminate()
                 QTimer.singleShot(3000, lambda p=process: p.kill() if p.state() != QProcess.NotRunning else None)
 
@@ -195,14 +280,17 @@ class ProcessControls(QWidget):
             return
         self.validate_button.setEnabled(False)
         self.status.setText('Выполняется исходная синтетическая проверка P300…')
+        self.diagnostic.emit('Проверка', 'Запущена синтетическая проверка P300')
         self.validation_job = ValidationJob(self)
         self.validation_job.completed.connect(self._validation_done)
         self.validation_job.failed.connect(lambda text: self.status.setText('Проверка не завершена: ' + text))
+        self.validation_job.failed.connect(lambda _text: self.diagnostic.emit('Проверка', 'Ошибка синтетической проверки'))
         self.validation_job.finished.connect(lambda: self.validate_button.setEnabled(not self.closing))
         self.validation_job.finished.connect(self.shutdown_progress)
         self.validation_job.start()
 
     def _validation_done(self, report):
+        self.diagnostic.emit('Проверка', 'Синтетическая проверка завершена; оборудование не проверялось')
         text = json.dumps(report, ensure_ascii=False, indent=2)
         try:
             path = output_root() / 'p300_synthetic_validation.json'

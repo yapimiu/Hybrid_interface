@@ -1,0 +1,127 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "openrouter/moonshotai/kimi-k2.6",
+  "default_agent": "architect",
+  "subagent_depth": 1,
+  "shell": "/bin/zsh",
+  "permissions": [
+    {
+      "action": "external_directory",
+      "resource": "*",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "*",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "git status *",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git diff *",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git log *",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git push *",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "git reset --hard *",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "git clean -fd *",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "rm -rf *",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "sudo *",
+      "effect": "deny"
+    }
+  ],
+  "agents": {
+    "architect": {
+      "description": "Primary Kimi architect; audits, plans, delegates implementation to coder and checks diffs.",
+      "mode": "primary",
+      "model": "openrouter/moonshotai/kimi-k2.6",
+      "permissions": [
+        {
+          "action": "edit",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "subagent",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "subagent",
+          "resource": "coder",
+          "effect": "allow"
+        }
+      ]
+    },
+    "coder": {
+      "description": "Focused Claude Haiku implementation subagent, with bounded scope and tests.",
+      "mode": "subagent",
+      "model": "openrouter/anthropic/claude-haiku-5.5",
+      "permissions": [
+        {
+          "action": "subagent",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "edit",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "*",
+          "effect": "ask"
+        }
+      ]
+    }
+  },
+  "command": {
+    "audit": {
+      "description": "Inspect repo and propose a safe plan without changes",
+      "agent": "architect",
+      "template": "Audit this repository for the task: $ARGUMENTS. First inspect git status and tests. Identify relevant modules, current behaviors, risk boundaries, and small implementation stages. Do not edit. Respond in Russian."
+    },
+    "implement": {
+      "description": "Plan, delegate and verify one bounded development task",
+      "agent": "architect",
+      "template": "Implement this task in small safe increments: $ARGUMENTS. Inspect current behavior and tests; delegate all file changes to coder. Review the diff, check tests, state what was verified. No deploy, push or destructive operations. Respond in Russian."
+    },
+    "verify": {
+      "description": "Review working tree, changes and regression checks",
+      "agent": "architect",
+      "template": "Review current git diff and task-specific tests. Identify regressions, unverified claims, and remaining risks. Do not edit. Respond in Russian."
+    },
+    "review-p300": {
+      "agent": "architect",
+      "description": "Review p300",
+      "template": "You are architect. Read the current P300/EEG code and documentation, identify invariants and regression tests before proposing any refactor. Preserve original Pronin algorithms, LSL event markers, timestamps and archive formats. Do not edit."
+    }
+  }
+}

@@ -46,6 +46,7 @@ class ExperimentPanel(QWidget):
         self.stimulus_source = QComboBox()
         self.stimulus_source.addItem('Встроенный стимулятор Пронина', False)
         self.stimulus_source.addItem('Сторонний стимулятор P300 (маркеры по LSL)', True)
+        self.stimulus_source.addItem('Карточки камеры — P300', 'camera')
         self.stimulus_source.setToolTip('Во втором режиме программа не запускает стимулятор: она ждёт '
             'поток маркеров, выбранный на вкладке P300 (пустое имя — автоматический поиск). '
             'Сторонний стимулятор должен '
@@ -96,7 +97,7 @@ class ExperimentPanel(QWidget):
             row.addWidget(button)
         layout.addLayout(row)
         self.hybrid_button = hybrid
-        self.status = QLabel('Готовность: требуется EEG с поступающими отсчётами и Python окружения Пронина.')
+        self.status = QLabel('Готовность: для записи требуется EEG с поступающими отсчётами.')
         self.status.setWordWrap(True)
         self.status.setStyleSheet('padding: 12px; background: #18333c; color: white; font-size: 15px;')
         layout.addWidget(self.status)
@@ -128,9 +129,10 @@ class ExperimentPanel(QWidget):
         try:
             if not self.folder.text().strip():
                 raise ValueError('Выберите папку для эксперимента')
+            source = self.stimulus_source.currentData()
             plan = ExperimentPlan(self.subject.text().strip(), self.trials.value(),
                                   self.repetitions.value(), self.seed.value(), self.pause.value(),
-                                  external_stimulus=self.stimulus_source.currentData())
+                                  external_stimulus=bool(source), camera_cards=source == 'camera')
             self.controller.start(plan, Path(self.folder.text()))
             self.table.setRowCount(0)
         except Exception as exc:
@@ -156,7 +158,9 @@ class ExperimentPanel(QWidget):
 
     def refresh(self):
         window = self.viewer
-        if self.stimulus_source.currentData():
+        if self.stimulus_source.currentData() == 'camera':
+            stimulus_note = 'Настройте модель и источник изображения на вкладке «Запуск и проверка». Окно карточек откроется автоматически.'
+        elif self.stimulus_source.currentData():
             stimulus_note = (f'Сторонний стимулятор: перед началом запустите его. Поток маркеров: '
                 f'«{window.p300_panel.marker_name.text() or "автоматический поиск"}». '
                 'Если потоков несколько, выберите нужный на вкладке P300 до начала сессии. '

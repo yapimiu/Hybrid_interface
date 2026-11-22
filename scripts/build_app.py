@@ -9,6 +9,9 @@ def _run(cmd: list[str]) -> None:
 
 
 def main() -> int:
+    if sys.version_info[:2] != (3, 10):
+        print("Сборка требует Python 3.10.", file=sys.stderr)
+        return 2
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     spec_path = os.path.join(repo_root, "hybrid_interface.spec")
 

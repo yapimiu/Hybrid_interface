@@ -22,8 +22,11 @@ class ExperimentPlan:
     seed: int = 0
     pause_s: float = 1.0
     external_stimulus: bool = False
+    camera_cards: bool = False
 
     def __post_init__(self):
+        if self.camera_cards and not self.external_stimulus:
+            raise ValueError('Карточки камеры требуют внешнего стимулятора')
         if not self.subject.strip():
             raise ValueError('Введите идентификатор испытуемого')
         if not 1 <= self.trials <= 200 or not 5 <= self.repetitions <= 40:
@@ -74,8 +77,10 @@ class ExperimentController(QObject):
         self.end_received_at = None
         self.last_flash_at = None
         self.stimulus_launched = False
+        self.camera_launched = False
         self.completed = False
         self.trial_target = None
+        self._previous_marker_name = None
         self.timer = QTimer(self)
         self.timer.setInterval(100)
         self.timer.timeout.connect(self.tick)
@@ -107,7 +112,9 @@ class ExperimentController(QObject):
             raise ValueError('Остановите отдельный анализ/стимулятор/протокол перед единой сессией')
         if not any(cb.isChecked() for cb in self.panel.channel_checkboxes):
             raise ValueError('Выберите EEG-каналы ROI на вкладке P300')
-        if not plan.external_stimulus:
+        if plan.camera_cards:
+            self.components.validate_camera()
+        elif not plan.external_stimulus:
             self.components.validate_python()
         self.plan = plan
         self.targets = [] if plan.external_stimulus else plan.targets()
@@ -116,6 +123,7 @@ class ExperimentController(QObject):
         self.results = []
         self.completed = False
         self.stimulus_launched = False
+        self.camera_launched = False
         self.directory = Path(parent_directory) / (datetime.now().strftime('session_%Y%m%d_%H%M%S_') + uuid.uuid4().hex[:6])
         metadata = {'schema': 'hybrid-bci-session/v1', 'subject': plan.subject,
                     'started_utc': datetime.now(timezone.utc).isoformat(),
@@ -128,6 +136,8 @@ class ExperimentController(QObject):
                     'analysis': {'mode': 'auc', 'baseline_ms': self.panel.spin_baseline.value(),
                     'window_ms': [self.panel.spin_x.value(), self.panel.spin_y.value()],
                     'car': self.panel.chk_car.isChecked(), 'artifact_uv': self.panel.spin_artifact_thresh.value()}}
+        if plan.camera_cards:
+            metadata['stimulus']['marker_stream'] = f'HybridCameraP300Markers_{self.directory.name}'
         self.writer = SessionWriter(self.directory, metadata, self)
         self.writer.ready.connect(self._recording_ready)
         self.writer.failed.connect(self.fail)
@@ -136,6 +146,10 @@ class ExperimentController(QObject):
         if not plan.external_stimulus:
             self.panel._clear_marker_selection()
             self.panel.marker_name.setText('BCI_StimMarkers')
+        elif plan.camera_cards:
+            self._previous_marker_name = self.panel.marker_name.text()
+            self.panel._clear_marker_selection()
+            self.panel.marker_name.setText(metadata['stimulus']['marker_stream'])
         self.panel.set_experiment_owned(True)
         self.components.managed_session = True
         self._state('preparing', 'Подготовка архива' + ('…' if plan.external_stimulus else ' и исходного стимулятора…'))
@@ -157,6 +171,14 @@ class ExperimentController(QObject):
             write_stim_control(self.directory, {'state': 'paused', 'message': 'Подготовка EEG и маркеров'})
             self.panel._on_disconnect_clicked()
             self.panel.set_experiment_owned(True)
+            if self.plan.camera_cards:
+                self.camera_launched = True
+                self.deadline = time.monotonic() + 600
+                self._state('connecting', 'Запуск карточек и ожидание их потока маркеров…')
+                if self.components.launch('camera', extra_args=[str(self.directory.resolve())]) is None:
+                    self.camera_launched = False
+                    raise RuntimeError(self.components.status.text())
+                return
             if self.plan.external_stimulus:
                 self.stimulus_launched = False
                 self.deadline = time.monotonic() + 600
@@ -267,7 +289,9 @@ class ExperimentController(QObject):
                 self.fail('EEG не передаёт свежие отсчёты более 3 секунд')
             elif self.state == 'connecting':
                 if now > self.deadline:
-                    if self.plan.external_stimulus:
+                    if self.plan.camera_cards:
+                        self.fail('Поток карточек не появился. Проверьте источник изображения и вкладку «Журнал».')
+                    elif self.plan.external_stimulus:
                         self.fail('Не удалось подключить поток маркеров стороннего стимулятора. '
                                   'Проверьте, что стимулятор запущен и публикует маркеры с именем '
                                   f'«{self.panel.marker_name.text() or "автоматический поиск"}»')
@@ -330,6 +354,10 @@ class ExperimentController(QObject):
     def _component_finished(self, kind, code):
         if kind == 'stimulus' and self.active and self.stimulus_launched:
             self.fail(f'Стимулятор завершился до окончания сессии (код {code})')
+        elif kind == 'camera' and self.active and self.camera_launched:
+            if code == 0 and self.index >= self._trial_total():
+                return
+            self.fail(f'Окно карточек закрылось до завершения эксперимента (код {code}). Подробности на вкладке «Журнал».')
 
     def fail(self, message):
         if self.state == 'failed':
@@ -366,7 +394,7 @@ class ExperimentController(QObject):
             except Exception as exc:
                 errors.append(str(exc))
         finally:
-            if self.stimulus_launched:
+            if self.stimulus_launched or (self.camera_launched and (not protocol_complete or errors)):
                 self.components.stop_processes()
             if errors:
                 reason += '; ошибка завершения: ' + '; '.join(errors)
@@ -376,6 +404,9 @@ class ExperimentController(QObject):
                 self.writer.finish(reason, protocol_complete=protocol_complete)
 
     def _writer_finished(self):
+        if self._previous_marker_name is not None:
+            self.panel.marker_name.setText(self._previous_marker_name)
+            self._previous_marker_name = None
         self.panel.set_experiment_owned(False)
         self.components.managed_session = False
         self.state_changed.emit(self.state, f'{self.message}. Архив закрыт: {self.directory}')

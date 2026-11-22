@@ -2,5 +2,9 @@ pylsl==1.17.6
 numpy==2.2.6
 pyqtgraph==0.13.7
 PyQt5==5.15.11
-scipy==1.15.3
+scipy==1.14.1
 openpyxl==3.1.5
+psychopy==2026.1.0
+pyserial==3.5
+pythonnet==3.0.5; sys_platform == 'win32'
+-r requirements-camera.txt
