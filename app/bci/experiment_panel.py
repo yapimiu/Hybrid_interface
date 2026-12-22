@@ -6,14 +6,14 @@ import numpy as np
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QGroupBox,
     QLabel, QLineEdit, QSpinBox, QDoubleSpinBox, QPushButton, QFileDialog, QComboBox,
-    QTableWidget, QTableWidgetItem, QHeaderView)
+    QTableWidget, QTableWidgetItem, QHeaderView, QScrollArea)
 
 from .experiment import ExperimentController, ExperimentPlan
 from .panel import output_root
 from .erp_sums import ObjectSumsView
 
 
-class ExperimentPanel(QWidget):
+class ExperimentPanel(QScrollArea):
     def __init__(self, viewer, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -28,14 +28,16 @@ class ExperimentPanel(QWidget):
         ''')
         self.viewer = viewer
         self.controller = ExperimentController(viewer.p300_panel, viewer.component_controls, self)
-        layout = QVBoxLayout(self)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QScrollArea.NoFrame)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        self.setWidget(content)
         title = QLabel('Эксперимент P300')
         title.setStyleSheet('font-size: 24px; font-weight: bold; color: #5bc0be;')
         layout.addWidget(title)
-        description = QLabel('Программа ведёт серию P300-проб: подключает маркеры, регистрирует ERP и сохраняет '
-            'результаты. В каждой пробе испытуемый смотрит на указанную целевую плитку. '
-            'Стимулятор может запускаться самой программой (исходное ПО Пронина) или работать '
-            'со сторонним стимулятором P300 со своим потоком маркеров LSL.')
+        description = QLabel('Для проверки экрана выберите канал фотодиода и оставьте датчик на одной плитке. '
+                             'В режиме P300 испытуемый смотрит на указанную целевую плитку.')
         description.setWordWrap(True)
         layout.addWidget(description)
         self.readiness = QLabel()
@@ -52,6 +54,24 @@ class ExperimentPanel(QWidget):
             'Сторонний стимулятор должен '
             'публиковать маркеры -1|trial_start|target=N, вспышки и -2|trial_end.')
         form.addRow('Источник стимуляции:', self.stimulus_source)
+        self._photodiode_stream = None
+        self.photodiode_channel = QComboBox()
+        self.photodiode_channel.addItem('Выключено', None)
+        self.photodiode_channel.setEnabled(False)
+        self.photodiode_channel.setToolTip('Канал датчика в потоке EEG/Signal. Нумерация каналов с 1. '
+                                           'Для проверки нужны вспышки и паузы по 100 мс и baseline от 80 мс.')
+        self.photodiode_expected = QComboBox()
+        self.photodiode_expected.addItem('Не указана', None)
+        for tile in range(9):
+            self.photodiode_expected.addItem(str(tile), tile)
+        self.photodiode_expected.setEnabled(False)
+        self.photodiode_expected.setToolTip('Фактическое положение фотодиода на всю серию. Используется только для сверки.')
+        self.photodiode_channel.currentIndexChanged.connect(self._photodiode_changed)
+        sensor_row = QHBoxLayout()
+        sensor_row.addWidget(self.photodiode_channel, stretch=1)
+        sensor_row.addWidget(QLabel('Плитка под датчиком:'))
+        sensor_row.addWidget(self.photodiode_expected)
+        form.addRow('Канал фотодиода:', sensor_row)
         self.subject = QLineEdit()
         self.subject.setPlaceholderText('Например, S01')
         self.trials = QSpinBox()
@@ -71,6 +91,7 @@ class ExperimentPanel(QWidget):
         self.pause.setValue(1)
         self.folder = QLineEdit(str(output_root() / 'experiments'))
         browse = QPushButton('Выбрать папку…')
+        browse.setStyleSheet('padding: 3px 8px;')
         browse.clicked.connect(self.browse)
         folder_row = QHBoxLayout()
         folder_row.addWidget(self.folder)
@@ -105,9 +126,12 @@ class ExperimentPanel(QWidget):
         self.live.setWordWrap(True)
         self.live.setStyleSheet('font-size: 20px; color: #5bc0be; padding: 8px;')
         layout.addWidget(self.live)
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(['Проба', 'Предъявленная цель', 'Предполагаемый объект', 'Чистых эпох минимум', 'Результат'])
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.photodiode_live = QLabel()
+        self.photodiode_live.setWordWrap(True)
+        self.photodiode_live.setStyleSheet('font-size: 20px; color: #ffcf80; padding: 8px;')
+        layout.addWidget(self.photodiode_live)
+        self.table = QTableWidget()
+        self._reset_results(False)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         layout.addWidget(self.table, stretch=1)
         self.sums_view = ObjectSumsView(viewer.p300_panel, 'Сумма эпох по объектам: текущая / последняя проба')
@@ -120,6 +144,40 @@ class ExperimentPanel(QWidget):
         self.timer.start()
         self.refresh()
 
+    def _photodiode_changed(self):
+        enabled = self.photodiode_channel.currentData() is not None
+        self.photodiode_expected.setEnabled(enabled)
+        if not enabled:
+            self.photodiode_expected.setCurrentIndex(0)
+
+    def _sync_photodiode_channels(self):
+        panel = self.viewer.p300_panel
+        if panel.stream_info is self._photodiode_stream:
+            return
+        self._photodiode_stream = panel.stream_info
+        self.photodiode_channel.clear()
+        self.photodiode_channel.addItem('Выключено', None)
+        if panel.stream_info is not None:
+            for index, name in enumerate(panel.stream_names):
+                self.photodiode_channel.addItem(f'{index + 1} · {name}', index)
+        self.photodiode_channel.setEnabled(self.photodiode_channel.count() > 1)
+
+    def _reset_results(self, optical):
+        self.table.setRowCount(0)
+        headers = ['Проба', 'Предъявленная цель', 'Предполагаемый объект', 'Чистых эпох минимум', 'Результат']
+        if optical:
+            headers = ['Проба', 'Цель (cue)', 'Объект AUC', 'Мин. чистых эпох', 'Результат AUC', 'Фотодиод']
+        self.table.setColumnCount(len(headers))
+        self.table.setHorizontalHeaderLabels(headers)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Stretch)
+        self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents if optical else QHeaderView.Interactive)
+        if optical:
+            for index in range(4):
+                header.setSectionResizeMode(index, QHeaderView.ResizeToContents)
+        self.photodiode_live.setVisible(optical)
+        self.photodiode_live.setText('Фотодиод — ожидание завершения пробы')
+
     def browse(self):
         path = QFileDialog.getExistingDirectory(self, 'Папка экспериментов', self.folder.text())
         if path:
@@ -129,12 +187,18 @@ class ExperimentPanel(QWidget):
         try:
             if not self.folder.text().strip():
                 raise ValueError('Выберите папку для эксперимента')
+            channel = self.photodiode_channel.currentData()
+            self._sync_photodiode_channels()
+            if channel != self.photodiode_channel.currentData():
+                raise ValueError('Поток EEG изменился. Заново выберите канал фотодиода.')
             source = self.stimulus_source.currentData()
             plan = ExperimentPlan(self.subject.text().strip(), self.trials.value(),
                                   self.repetitions.value(), self.seed.value(), self.pause.value(),
-                                  external_stimulus=bool(source), camera_cards=source == 'camera')
+                                  external_stimulus=bool(source), camera_cards=source == 'camera',
+                                  photodiode_channel=channel, photodiode_expected=self.photodiode_expected.currentData())
             self.controller.start(plan, Path(self.folder.text()))
-            self.table.setRowCount(0)
+            self._reset_results(channel is not None)
+            self.refresh()
         except Exception as exc:
             self.status.setText(str(exc))
 
@@ -146,6 +210,8 @@ class ExperimentPanel(QWidget):
         self.hybrid_button.setEnabled(not active and not writing)
         self.stop_button.setEnabled(active)
         self.status.setText(text)
+        if not active and not self.controller.results and not self.photodiode_live.isHidden():
+            self.photodiode_live.setText('Фотодиод — нет завершённых проб')
 
     def show_result(self, result):
         row = self.table.rowCount()
@@ -153,11 +219,28 @@ class ExperimentPanel(QWidget):
         values = [result['trial'], result['target'], result['winner'] if result['winner'] is not None else '—',
                   min(result['clean_counts'].values()),
                   'Выбор получен' if result['status'] == 'decision' else 'Недостаточно пригодных данных']
+        sensor = result.get('photodiode')
+        if sensor is not None:
+            tile, expected = sensor['tile'], sensor['expected']
+            if tile is None:
+                report = f'Недостаточно данных. {sensor["reason"]}'
+            elif expected is None:
+                report = f'Плитка {tile}. Положение датчика не указано'
+            elif sensor['matches']:
+                report = f'Плитка {tile}. Совпадение'
+            else:
+                report = f'Плитка {tile}. Расхождение с указанной плиткой {expected}'
+            self.photodiode_live.setText(f'Фотодиод · проба {result["trial"]} · {report}')
+            values.append(report)
         for column, value in enumerate(values):
             self.table.setItem(row, column, QTableWidgetItem(str(value)))
+        if sensor is not None:
+            self.table.scrollToBottom()
+            self.ensureWidgetVisible(self.photodiode_live)
 
     def refresh(self):
         window = self.viewer
+        self._sync_photodiode_channels()
         if self.stimulus_source.currentData() == 'camera':
             stimulus_note = 'Настройте модель и источник изображения на вкладке «Запуск и проверка». Окно карточек откроется автоматически.'
         elif self.stimulus_source.currentData():
@@ -167,6 +250,9 @@ class ExperimentPanel(QWidget):
                 'Программа не запускает и не останавливает его процесс.')
         else:
             stimulus_note = 'Исходный стимулятор будет запущен автоматически при начале сессии.'
+        if self.photodiode_channel.currentData() is not None:
+            stimulus_note += (' При записи EEG исключите фотодиод из ROI и отключите CAR (учитывает все каналы). '
+                              'Если подключён только датчик, оставьте его в ROI и смотрите только результат «Фотодиод».')
         self.readiness.setText(f'EEG: {window.stream_name or "не подключён"}; отсчётов: {window.sample_count}. '
             f'P300: {"маркеры подключены" if window.p300_panel._inlet_markers is not None else "ожидает маркеры"}. '
             + stimulus_note)
@@ -184,7 +270,8 @@ class ExperimentPanel(QWidget):
             last = self.controller.results[-1]
             winner = last['winner']
             minimum = min(last['clean_counts'].values())
-        self.live.setText(f'Объект внимания (предварительно / последняя проба): {winner if winner is not None else "—"}; '
+        label = 'AUC' if not self.photodiode_live.isHidden() else 'Объект внимания'
+        self.live.setText(f'{label} (предварительно / последняя проба): {winner if winner is not None else "—"}; '
                           f'эпох каждой плитки минимум: {minimum}/5')
 
     def open_hybrid(self):

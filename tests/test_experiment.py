@@ -1,6 +1,8 @@
 """Session orchestration contracts, using unchanged upstream synthetic inlets."""
 import json
 from pathlib import Path
+import random
+from types import SimpleNamespace
 import time
 from unittest.mock import patch
 
@@ -114,6 +116,114 @@ def test_preflight_requires_samples_not_only_discovery(app, tmp_path):
         panel.begin_shutdown()
 
 
+def test_photodiode_preflight(app, tmp_path):
+    panel = P300Panel()
+    panel.set_stream(StreamInfo('test', 'Signal', 1, 250), ['AUX'])
+    controller = ExperimentController(panel, Components())
+    controller.last_eeg_at = time.monotonic()
+    try:
+        with pytest.raises(ValueError, match='канал фотодиода'):
+            ExperimentPlan('test', photodiode_expected=0)
+        with pytest.raises(ValueError, match='0..8'):
+            ExperimentPlan('test', photodiode_channel=0, photodiode_expected=9)
+        with pytest.raises(ValueError, match='канала фотодиода'):
+            controller.start(ExperimentPlan('test', photodiode_channel=1), tmp_path)
+        panel.spin_baseline.setValue(20)
+        with pytest.raises(ValueError, match='baseline'):
+            controller.start(ExperimentPlan('test', photodiode_channel=0), tmp_path)
+        assert not list(tmp_path.iterdir())
+    finally:
+        cleanup(app, panel, controller)
+
+
+def simulated_flashes(target, sensor_tile):
+    """Drive the vendored state machine with a virtual clock, no display or LSL outlet."""
+    clock = SimpleNamespace(getTime=lambda: now)
+    with patch.dict('sys.modules', psychopy=SimpleNamespace(core=SimpleNamespace(Clock=lambda: clock))):
+        from vendor.hybrid_bci.core import Grid, LslMarkerSender, StimulusController
+        from vendor.hybrid_bci.core import stimulus_controller
+    with patch.object(LslMarkerSender, '_init_stream'):
+        stimulus = StimulusController(Grid(), isi=.1)
+    now = 0.
+    stimulus.start_experiment(5, target)
+    markers, levels, order = [], [], []
+    with patch.object(stimulus_controller, 'random', random.Random(12)):
+        for sample in range(250 * 25):
+            now = sample / 250
+            event = stimulus.update()
+            levels.append(float(stimulus.grid.tiles[sensor_tile].active))
+            if not event:
+                continue
+            kind = event['event']
+            if kind == 'trial_start':
+                value = f'-1|trial_start|target={event["target"]}'
+            elif kind == 'trial_end':
+                markers.append(MarkerEvent(now, '-2|trial_end'))
+                break
+            else:
+                value = f'{100 + event["tile_id"]}|{kind}'
+                if kind == 'on':
+                    order.append(event['tile_id'])
+            markers.append(MarkerEvent(now, value))
+    blocks = np.reshape(order, (5, 9))
+    assert all(sorted(block) == list(range(9)) for block in blocks)
+    assert len(set(map(tuple, blocks))) > 1
+    return markers, np.pad(levels, (0, 350))
+
+
+def test_random_flashes_to_independent_photodiode_archive(app, tmp_path):
+    panel = P300Panel()
+    panel.set_stream(StreamInfo('test', 'Signal', 2, 250), ['Cz', 'Photo'])
+    panel.input_unit.setCurrentText('mV')
+    panel.channel_checkboxes[1].setChecked(False)
+    panel.chk_car.setChecked(False)
+    controller = ExperimentController(panel, Components())
+    controller.last_eeg_at = time.monotonic()
+    try:
+        plan = ExperimentPlan('test', trials=1, repetitions=5, photodiode_channel=1,
+                              photodiode_expected=4)
+        controller.start(plan, tmp_path)
+        wait(app, lambda: controller.state == 'connecting')
+        controller.timer.stop()
+        cue = controller.targets[0]
+        actual = 0 if cue != 0 else 8
+        events, levels = simulated_flashes(cue, actual)
+        inlet = Markers()
+        panel._attach_markers(inlet, panel.connection_revision)
+        panel._timer.stop()
+        # Release each marker with the corresponding chunk; only the sensor sees light.
+        for start in range(0, len(levels), 10):
+            light = levels[start:start + 10]
+            times = (start + np.arange(len(light))) / 250
+            inlet.arm([e for e in events if times[0] <= e.lsl_time <= times[-1]])
+            samples = np.column_stack((np.zeros_like(light), light))
+            controller.eeg(samples, times)
+            panel.submit_eeg(samples, times)
+            with patch('p300_analysis.qt_window.lsl_local_clock', return_value=times[-1]):
+                panel._update_loop()
+        assert controller.state == 'draining' and not panel.pending_markers
+        controller.end_received_at = controller.last_flash_at = time.monotonic() - 2
+        controller.last_eeg_at = time.monotonic()
+        controller.tick()
+        controller.deadline = 0
+        controller.tick()
+        wait(app, controller.stopped)
+        assert controller.state == 'completed'
+        folder = controller.directory
+        meta = json.loads((folder / 'session.json').read_text(encoding='utf-8'))
+        assert meta['plan']['photodiode_channel'] == 1 and meta['roi_0idx'] == [0]
+        result = json.loads((folder / 'trial_001/result.json').read_text(encoding='utf-8'))
+        assert result['target'] == cue and result['winner'] is None
+        optical = result['photodiode']
+        assert optical['tile'] == actual and optical['matches'] is False
+        assert optical['expected'] == 4 and optical['scores_uv'][str(actual)] == pytest.approx(1000)
+        assert optical['counts'] == {str(i): 5 for i in range(9)}
+        raw = np.loadtxt(folder / 'eeg.csv', delimiter=',', skiprows=1, encoding='utf-8-sig')
+        np.testing.assert_array_equal(raw[:, 2], levels)
+    finally:
+        cleanup(app, panel, controller)
+
+
 def test_full_session_preserves_raw_and_cannot_guess_missing_classes(app, tmp_path):
     panel, components, controller = setup(app, tmp_path)
     try:
@@ -152,6 +262,7 @@ def test_full_session_preserves_raw_and_cannot_guess_missing_classes(app, tmp_pa
         assert meta['recording_complete'] and meta['protocol_complete']
         result = json.loads((controller.directory / 'trial_001/result.json').read_text())
         assert result['target'] == target and result['winner'] is None
+        assert 'photodiode' not in result
         with np.load(controller.directory / 'trial_001/epochs.npz', allow_pickle=False) as archive:
             assert archive['epochs'].shape[1] == 226
         events = [json.loads(line) for line in (controller.directory / 'events.jsonl').read_text().splitlines()]

@@ -12,6 +12,7 @@ from .session import SessionWriter
 from .controls import UPSTREAM_COMMIT
 from .upstream import protocol_helper
 from .erp_sums import decision_window, empty_sums, live_sums, object_numbers
+from .photodiode import analyze_photodiode
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,8 @@ class ExperimentPlan:
     pause_s: float = 1.0
     external_stimulus: bool = False
     camera_cards: bool = False
+    photodiode_channel: int | None = None  # индекс канала в общем EEG/Signal, с нуля
+    photodiode_expected: int | None = None  # положение датчика, независимо от cue
 
     def __post_init__(self):
         if self.camera_cards and not self.external_stimulus:
@@ -33,6 +36,14 @@ class ExperimentPlan:
             raise ValueError('Число проб: 1..200; повторений каждой плитки: 5..40')
         if not 0 <= self.pause_s <= 60:
             raise ValueError('Пауза должна быть от 0 до 60 секунд')
+        if self.photodiode_channel is not None and (
+                type(self.photodiode_channel) is not int or self.photodiode_channel < 0):
+            raise ValueError('Некорректный индекс канала фотодиода')
+        if self.photodiode_expected is not None:
+            if self.photodiode_channel is None:
+                raise ValueError('Для сверки плитки выберите канал фотодиода')
+            if type(self.photodiode_expected) is not int or not 0 <= self.photodiode_expected <= 8:
+                raise ValueError('Плитка под фотодиодом должна быть в диапазоне 0..8')
 
     def targets(self):
         queue, _ = protocol_helper('experiment_queue').build_p300_block_queue(
@@ -110,6 +121,11 @@ class ExperimentController(QObject):
             raise ValueError('EEG-поток найден, но свежие отсчёты не поступают')
         if self.panel._recording_epochs or self.components.any_running():
             raise ValueError('Остановите отдельный анализ/стимулятор/протокол перед единой сессией')
+        if plan.photodiode_channel is not None:
+            if plan.photodiode_channel >= info.channel_count():
+                raise ValueError('В текущем потоке нет выбранного канала фотодиода')
+            if self.panel.spin_baseline.value() < 80:
+                raise ValueError('Для проверки фотодиода задайте baseline не менее 80 мс на вкладке P300')
         if not any(cb.isChecked() for cb in self.panel.channel_checkboxes):
             raise ValueError('Выберите EEG-каналы ROI на вкладке P300')
         if plan.camera_cards:
@@ -335,7 +351,11 @@ class ExperimentController(QObject):
         result['sum_numbers'] = {'window_ms': list(window), 'max_object': number_max,
                                  'values_uv': {str(o): float(v) for o, v in zip(sums.objects, numbers)},
                                  'note': 'Mean baseline-corrected amplitude of the summed ERP; descriptive, not calibrated.'}
-        self.writer.submit('trial', (self.index + 1, self.panel._last_run_export_data or {}, result, (sums, window)))
+        run = self.panel._last_run_export_data or {}
+        if self.plan.photodiode_channel is not None:
+            result['photodiode'] = analyze_photodiode(
+                run, self.plan.photodiode_channel, self.plan.photodiode_expected)
+        self.writer.submit('trial', (self.index + 1, run, result, (sums, window)))
         self.last_sums = sums
         self.results.append(result)
         self.trial_finished.emit(result)
