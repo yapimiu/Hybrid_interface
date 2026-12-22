@@ -180,10 +180,14 @@ def test_random_flashes_to_independent_photodiode_archive(app, tmp_path):
     controller = ExperimentController(panel, Components())
     controller.last_eeg_at = time.monotonic()
     try:
-        plan = ExperimentPlan('test', trials=1, repetitions=5, photodiode_channel=1,
-                              photodiode_expected=4)
+        plan = ExperimentPlan('test', trials=1, repetitions=5, photodiode_channel=1)
+        previews = []
+        controller.photodiode_updated.connect(
+            lambda trial, sensor: previews.append((trial, controller.state, sensor)))
         controller.start(plan, tmp_path)
         wait(app, lambda: controller.state == 'connecting')
+        live_path = controller.directory / 'photodiode_live.json'
+        assert json.loads(live_path.read_text(encoding='utf-8'))['trial'] == 0
         controller.timer.stop()
         cue = controller.targets[0]
         actual = 0 if cue != 0 else 8
@@ -202,6 +206,14 @@ def test_random_flashes_to_independent_photodiode_archive(app, tmp_path):
             with patch('p300_analysis.qt_window.lsl_local_clock', return_value=times[-1]):
                 panel._update_loop()
         assert controller.state == 'draining' and not panel.pending_markers
+        assert previews[0][2]['tile'] is None
+        first = next(item for item in previews if item[2]['tile'] is not None)
+        assert first[:2] == (1, 'trial')
+        assert first[2]['tile'] == actual and min(first[2]['counts'].values()) == 2
+        assert not controller.results
+        wait(app, lambda: json.loads(live_path.read_text(encoding='utf-8'))['text'] == first[2]['text'])
+        assert 'предварительно' in first[2]['text']
+        assert json.loads((controller.directory / 'stim_control.json').read_text())['state'] == 'trial'
         controller.end_received_at = controller.last_flash_at = time.monotonic() - 2
         controller.last_eeg_at = time.monotonic()
         controller.tick()
@@ -212,11 +224,14 @@ def test_random_flashes_to_independent_photodiode_archive(app, tmp_path):
         folder = controller.directory
         meta = json.loads((folder / 'session.json').read_text(encoding='utf-8'))
         assert meta['plan']['photodiode_channel'] == 1 and meta['roi_0idx'] == [0]
+        assert meta['plan']['photodiode_expected'] is None
         result = json.loads((folder / 'trial_001/result.json').read_text(encoding='utf-8'))
         assert result['target'] == cue and result['winner'] is None
         optical = result['photodiode']
-        assert optical['tile'] == actual and optical['matches'] is False
-        assert optical['expected'] == 4 and optical['scores_uv'][str(actual)] == pytest.approx(1000)
+        assert 'предварительно' not in live_path.read_text(encoding='utf-8')
+        assert optical['tile'] == actual and actual != cue
+        assert optical['expected'] is None and optical['matches'] is None
+        assert optical['scores_uv'][str(actual)] == pytest.approx(1000)
         assert optical['counts'] == {str(i): 5 for i in range(9)}
         raw = np.loadtxt(folder / 'eeg.csv', delimiter=',', skiprows=1, encoding='utf-8-sig')
         np.testing.assert_array_equal(raw[:, 2], levels)
@@ -227,6 +242,7 @@ def test_random_flashes_to_independent_photodiode_archive(app, tmp_path):
 def test_full_session_preserves_raw_and_cannot_guess_missing_classes(app, tmp_path):
     panel, components, controller = setup(app, tmp_path)
     try:
+        assert not (controller.directory / 'photodiode_live.json').exists()
         assert '--stim-control-dir' in components.launched[0][1]
         assert json.loads((controller.directory / 'stim_control.json').read_text())['state'] == 'paused'
         target = controller.targets[0]

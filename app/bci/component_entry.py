@@ -6,6 +6,8 @@ import runpy
 import subprocess
 import sys
 
+from .stimulus_overlay import install_photodiode_overlay
+
 
 SCRIPTS = {'stimulus': 'run_app.py', 'protocol': 'scripts/protocol_runner_gui.py',
            'analyzer': 'scripts/p300_analyzer.py'}
@@ -41,7 +43,7 @@ def validate_arguments(kind, arguments):
         source.add_argument('--camera', type=int)
         source.add_argument('--video')
         parser.add_argument('--frontend')
-    parser.parse_args(arguments)
+    return parser.parse_args(arguments)
 
 
 def adapt_frozen_subprocesses(root, executable):
@@ -73,7 +75,7 @@ def main(arguments=None):
     parser.add_argument('arguments', nargs=argparse.REMAINDER)
     args = parser.parse_args(arguments)
     payload = args.arguments[1:] if args.arguments[:1] == ['--'] else args.arguments
-    validate_arguments(args.component, payload)
+    options = validate_arguments(args.component, payload)
     root = args.runtime_root.resolve()
     if not root.is_dir():
         parser.error('Не найден рабочий каталог компонента')
@@ -93,4 +95,9 @@ def main(arguments=None):
             del sys.modules[name]
     sys.path.insert(0, str(root))
     sys.argv = [str(script), *payload]
+    if args.component == 'stimulus' and options.stim_control_dir:
+        live_path = Path(options.stim_control_dir) / 'photodiode_live.json'
+        if live_path.is_file():
+            from gui import gui
+            install_photodiode_overlay(gui, live_path)
     runpy.run_path(str(script), run_name='__main__')

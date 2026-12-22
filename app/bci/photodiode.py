@@ -2,7 +2,7 @@
 import numpy as np
 
 
-def analyze_photodiode(run, channel, expected=None):
+def analyze_photodiode(run, channel, expected=None, *, preview=False):
     """Определить плитку по отдельному каналу до фильтрации, CAR и выбора ROI.
 
     Пороги — эвристики для проверки оптического сигнала. Значение expected
@@ -48,8 +48,9 @@ def analyze_photodiode(run, channel, expected=None):
         noise[tile] = max(np.median(np.abs(dark - dark_level[:, None])),
                           np.median(np.abs(light - light_level[:, None])))
 
-    if min(counts.values()) < 5:
-        return {**result, 'reason': 'Нужно минимум 5 пригодных вспышек каждой из 9 плиток'}
+    minimum = 2 if preview else 5
+    if min(counts.values()) < minimum:
+        return {**result, 'reason': f'Нужно минимум {minimum} пригодных вспышек каждой из 9 плиток'}
 
     tile = max(deltas, key=lambda i: scores[str(i)])
     peak, second = sorted(scores.values(), reverse=True)[:2]
@@ -63,3 +64,15 @@ def analyze_photodiode(run, channel, expected=None):
         return {**result, 'reason': 'Отклик фотодиода нестабилен от вспышки к вспышке'}
     return {**result, 'status': 'detected', 'tile': tile, 'reason': 'Устойчивый отклик фотодиода',
             'matches': tile == expected if expected is not None else None}
+
+
+def preview_photodiode(run, channel):
+    sensor = analyze_photodiode(run, channel, preview=True)
+    count = min(sensor['counts'].values())
+    if sensor['tile'] is not None:
+        text = f'Фотодиод · плитка {sensor["tile"]} (предварительно)'
+    elif count < 2:
+        text = f'Фотодиод · сбор данных {count}/2'
+    else:
+        text = 'Фотодиод · нет устойчивого отклика'
+    return {**sensor, 'text': text}

@@ -67,6 +67,10 @@ class SessionWriter(QThread):
             recorder.start(str(self.directory / 'eeg.csv'), self.metadata['channels'])
             events = (self.directory / 'events.jsonl').open('w', encoding='utf-8')
             self._metadata(recorder, False)
+            plan = self.metadata.get('plan', {})
+            live_path = self.directory / 'photodiode_live.json'
+            if plan.get('photodiode_channel') is not None and not plan.get('external_stimulus'):
+                live_path.write_text('{"trial": 0, "text": ""}', encoding='utf-8')
             self.ready.emit()
             while True:
                 if self.overflow.is_set():
@@ -79,6 +83,14 @@ class SessionWriter(QThread):
                     continue
                 if kind == 'eeg':
                     recorder.append(*payload)
+                elif kind == 'photodiode_live':
+                    temporary = live_path.with_suffix('.tmp')
+                    temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+                    try:
+                        temporary.replace(live_path)
+                    except PermissionError:
+                        # Windows may still have the previous frame open for reading.
+                        temporary.unlink(missing_ok=True)
                 elif kind == 'trial':
                     number, run, result, (sums, window) = payload
                     folder = self.directory / f'trial_{number:03d}'

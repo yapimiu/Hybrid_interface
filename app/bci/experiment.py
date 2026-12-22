@@ -12,7 +12,7 @@ from .session import SessionWriter
 from .controls import UPSTREAM_COMMIT
 from .upstream import protocol_helper
 from .erp_sums import decision_window, empty_sums, live_sums, object_numbers
-from .photodiode import analyze_photodiode
+from .photodiode import analyze_photodiode, preview_photodiode
 
 
 @dataclass(frozen=True)
@@ -68,6 +68,7 @@ def write_stim_control(directory, payload):
 class ExperimentController(QObject):
     state_changed = pyqtSignal(str, str)
     trial_finished = pyqtSignal(object)
+    photodiode_updated = pyqtSignal(int, object)
     shutdown_progress = pyqtSignal()
 
     def __init__(self, panel, components, parent=None):
@@ -91,12 +92,15 @@ class ExperimentController(QObject):
         self.camera_launched = False
         self.completed = False
         self.trial_target = None
+        self._optical_segments = 0
+        self._optical_text = ''
         self._previous_marker_name = None
         self.timer = QTimer(self)
         self.timer.setInterval(100)
         self.timer.timeout.connect(self.tick)
         self.panel.connection_changed.connect(self._connection_changed)
         self.panel.marker_observed.connect(self._marker)
+        self.panel.analysis_updated.connect(self._update_photodiode)
         self.panel.marker_selection_required.connect(self._marker_selection_required)
         self.components.component_finished.connect(self._component_finished)
 
@@ -240,6 +244,8 @@ class ExperimentController(QObject):
             self.trial_target = None
             self.deadline = time.monotonic() + 45
             total = self._trial_total()
+            self._optical_segments = -1
+            self._optical_text = ''
             if self.plan.external_stimulus:
                 self._state('trial', f'Проба {self.index + 1}/{total}: ожидание cue и вспышек от стороннего стимулятора')
                 write_stim_control(self.directory, {'state': 'trial', 'experiment_index': self.index + 1,
@@ -248,8 +254,24 @@ class ExperimentController(QObject):
                 self._state('trial', f'Проба {self.index + 1}/{total}: ожидание cue и случайных вспышек')
                 write_stim_control(self.directory, {'state': 'trial', 'target_tile_id': self.targets[self.index],
                     'experiment_index': self.index + 1, 'experiment_total': total, 'label': 'P300'})
+            self._update_photodiode()
         except Exception as exc:
             self.fail(str(exc))
+
+    def _update_photodiode(self):
+        if self.state not in ('trial', 'draining') or self.plan.photodiode_channel is None:
+            return
+        segments = self.panel._run_epoch_segments_export
+        if len(segments) == self._optical_segments:
+            return
+        self._optical_segments = len(segments)
+        run = {'epoch_segments': segments, 'epoch_time_ms': self.panel._epoch_geom.time_ms_template}
+        sensor = preview_photodiode(run, self.plan.photodiode_channel)
+        self.photodiode_updated.emit(self.index + 1, sensor)
+        text = sensor['text']
+        if self.stimulus_launched and text != self._optical_text:
+            self.writer.submit('photodiode_live', {'trial': self.index + 1, 'text': text})
+            self._optical_text = text
 
     def _marker(self, value, timestamp):
         if not self.active or self.writer is None:
@@ -360,7 +382,13 @@ class ExperimentController(QObject):
         self.results.append(result)
         self.trial_finished.emit(result)
         self.index += 1
-        write_stim_control(self.directory, {'state': 'paused', 'message': 'Между пробами'})
+        pause = {'state': 'paused', 'message': 'Между пробами'}
+        if self.stimulus_launched and 'photodiode' in result:
+            tile = result['photodiode']['tile']
+            text = f'Фотодиод · итог: плитка {tile}' if tile is not None else 'Фотодиод · недостаточно данных'
+            self.writer.submit('photodiode_live', {'trial': self.index, 'text': text})
+            pause.update(experiment_index=self.index, experiment_total=self._trial_total(), message=text)
+        write_stim_control(self.directory, pause)
         self.deadline = time.monotonic() + self.plan.pause_s
         self._state('pause', f'Проба сохранена. Выполнено {self.index}/{self._trial_total()}')
         self.panel.set_experiment_owned(True)
